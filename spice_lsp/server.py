@@ -1,769 +1,337 @@
-"""
-Spice Language Server Protocol Implementation.
+"""The Spice language server: what an editor asks about a .spc file, answered with the compiler's help"""
 
-This LSP server integrates with the Spice compiler's Lexer, Parser, and Type system
-to provide rich IDE features for .spc files.
-"""
-
+import ast
+import keyword as python_keyword
 import logging
-import sys
 import re
-import sysconfig
-import importlib
-from decimal import Decimal, InvalidOperation
-from typing import List, Optional, Dict, Tuple
+import sys
+import tokenize
+from decimal import Decimal
 from pathlib import Path
+from typing import Any, Optional
 
-from pygls.lsp.server import LanguageServer
 from lsprotocol.types import (
-    Diagnostic,
-    DiagnosticSeverity,
-    Position,
-    Range,
     CompletionItem,
     CompletionItemKind,
     CompletionList,
     CompletionParams,
-    Hover,
-    HoverParams,
-    MarkupContent,
-    MarkupKind,
-    DidOpenTextDocumentParams,
-    DidChangeTextDocumentParams,
-    DidSaveTextDocumentParams,
-    TextDocumentPositionParams,
-    Location,
-    PublishDiagnosticsParams,
-    TextDocumentSyncKind,
     DefinitionParams,
+    Diagnostic,
+    DiagnosticSeverity,
+    DidChangeTextDocumentParams,
+    DidChangeWatchedFilesParams,
+    DidCloseTextDocumentParams,
+    DidOpenTextDocumentParams,
+    DidSaveTextDocumentParams,
     DocumentSymbol,
     DocumentSymbolParams,
-    SymbolKind,
-    DidChangeWatchedFilesParams,
+    Hover,
+    HoverParams,
     InitializeParams,
+    InsertTextFormat,
+    Location,
+    MarkupContent,
+    MarkupKind,
+    Position,
+    PublishDiagnosticsParams,
+    Range,
+    SymbolKind,
+    TextDocumentSyncKind,
 )
+from pygls.lsp.server import LanguageServer
 
-from spice.lexer import Lexer
+import spice.annotations.builtins  # noqa: F401 - registers them
+from spice.annotations import all_processors
+from spice.compilation.implicit_imports import EXPORTS, REGISTRY
+from spice.compilation.spicefile import SpiceFile
+from spice.errors import SpiceError
 from spice.parser import Parser
 from spice.parser.ast_nodes import (
     ClassDeclaration,
-    FunctionDeclaration,
-    InterfaceDeclaration,
     DataClassDeclaration,
     EnumDeclaration,
+    FunctionDeclaration,
+    InterfaceDeclaration,
 )
-from spice.compilation.spicefile import SpiceFile
-from spice.compilation.checks import CheckError
-from spice.errors import SpiceError
 
-import spice.annotations.builtins
-from spice.annotations import all_processors
-
+from spice_lsp import __version__
 from spice_lsp.workspace import SpiceWorkspace, path_to_uri, uri_to_path
 
-# Set up file logging for debugging
+# The editor may not show what a server prints, so a file gets it too
 LOG_FILE = Path.home() / ".spice-lsp.log"
+log_handlers = [logging.StreamHandler(sys.stderr)]
+try:
+    log_handlers.append(logging.FileHandler(LOG_FILE, mode='w'))
+except OSError:
+    # A read-only home must not prevent the server from starting
+    pass
 logging.basicConfig(
     level=logging.DEBUG,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[
-        logging.FileHandler(LOG_FILE, mode='w'),
-        logging.StreamHandler(sys.stderr),
-    ]
+    handlers=log_handlers,
 )
 logger = logging.getLogger(__name__)
-logger.info(f"Spice LSP starting, logging to {LOG_FILE}")
 
-# Spice Language Server
-server = LanguageServer("spice-lsp", "v0.1", text_document_sync_kind=TextDocumentSyncKind.Full)
-
-# Every project the editor has a file open in. Module resolution and the
-# compile-time checks both go through this, so the server and the compiler
-# answer the same question the same way.
+server = LanguageServer("spice-lsp", __version__, text_document_sync_kind=TextDocumentSyncKind.Full)
 workspace = SpiceWorkspace()
 
 
+# Positions #
+
+# The editor counts lines from 0, and the compiler from 1. Both count columns from 0
+
+def _span(line: int, start: int, end: int) -> Range:
+    return Range(start=Position(line=line, character=start), end=Position(line=line, character=end))
+
+
+def _node_range(node: Any, name: str) -> Range:
+    """Where a declaration starts. The AST doesn't have where it ends, so this is as long as its name"""
+    return _span(max(0, node.line - 1), node.column, node.column + len(name))
+
+
+def _match_at(pattern: str, line: str, column: int) -> Optional[re.Match]:
+    """What matches `pattern` at the cursor, which can also be right behind it"""
+    return next((match for match in re.finditer(pattern, line) if match.start() <= column <= match.end()), None)
+
+
+# Documents #
+
+def _place(error: Any) -> tuple[str, int, int]:
+    """The message, line and column of whatever a check reports, counted like the compiler does"""
+    if isinstance(error, tuple):
+        line, column, message, _ = error
+        return message, line, column
+    if isinstance(error, SyntaxError):
+        return error.msg, error.lineno or 1, (error.offset or 1) - 1
+    return str(error), getattr(error, "line", 1), getattr(error, "column", 0)
+
+
 class SpiceDocument:
-    """One open Spice document, checked against the project it belongs to."""
+    """An open document and what is wrong with it"""
 
     def __init__(self, uri: str, source: str):
         self.uri = uri
         self.source = source
-        self.path = uri_to_path(uri)
-        self.diagnostics: List[Diagnostic] = []
-        self.ast = None
-        self.tokens = []
+        self.diagnostics: list[Diagnostic] = []
+
+        # None if it doesn't parse #
         self.spice_file: Optional[SpiceFile] = None
-        self.parse()
+        self.ast = None
 
-    @property
-    def project(self):
-        """The build this document sits in, or None if it was never analyzed."""
-        return getattr(self.spice_file, "project", None)
+        self._check()
 
-    def parse(self):
-        """Parse the document and collect diagnostics."""
+    def _check(self) -> None:
+        path = uri_to_path(self.uri)
         try:
-            logger.debug(f"Parsing document: {self.uri}")
-
-            if self.path is None:
-                # Not a file on disk - an untitled buffer, say. Nothing can be
-                # resolved against it, so check what there is on its own.
-                self._parse_standalone()
-                return
-
-            analysis = workspace.analyze(self.path, self.source)
-
+            analysis = workspace.analyze(path, self.source) if path else workspace.analyze_unsaved(self.source)
+        except SpiceError as error:
+            self._report("spice-parser", str(error), getattr(error, "line", 0), getattr(error, "column", 0))
+        except SyntaxError as error:
+            self._report("spice-syntax", str(error), error.lineno or 1, (error.offset or 1) - 1, length=1)
+        except Exception as error:
+            logger.exception(f"Unexpected error in {self.uri}")
+            self._report("spice-internal", f"Internal error: {error}")
+        else:
             self.spice_file = analysis.file
             self.ast = analysis.file.ast
-            self.tokens = analysis.file.tokens
-
             for source, error in analysis.errors:
-                self.diagnostics.append(self._make_diagnostic(error, source))
+                self._report(source, *_place(error))
             for source, warning in analysis.warnings:
-                self.diagnostics.append(
-                    self._make_diagnostic(warning, source, DiagnosticSeverity.Warning)
-                )
+                self._report(source, *_place(warning), severity=DiagnosticSeverity.Warning)
 
-            logger.debug(f"Analysis complete, {len(self.diagnostics)} diagnostics")
-
-        except SpiceError as e:
-            # Handle Spice-specific errors
-            line = getattr(e, 'line', 0)
-            column = getattr(e, 'column', 0)
-
-            self.diagnostics.append(
-                Diagnostic(
-                    range=Range(
-                        start=Position(line=max(0, line - 1), character=max(0, column)),
-                        end=Position(line=max(0, line - 1), character=max(0, column) + 10)
-                    ),
-                    message=str(e),
-                    severity=DiagnosticSeverity.Error,
-                    source="spice-parser"
-                )
-            )
-        except SyntaxError as e:
-            # Handle syntax errors
-            self.diagnostics.append(
-                Diagnostic(
-                    range=Range(
-                        start=Position(line=0, character=0),
-                        end=Position(line=0, character=10)
-                    ),
-                    message=str(e),
-                    severity=DiagnosticSeverity.Error,
-                    source="spice-syntax"
-                )
-            )
-        except Exception as e:
-            logger.exception(f"Unexpected error parsing document: {e}")
-            self.diagnostics.append(
-                Diagnostic(
-                    range=Range(
-                        start=Position(line=0, character=0),
-                        end=Position(line=0, character=10)
-                    ),
-                    message=f"Internal error: {str(e)}",
-                    severity=DiagnosticSeverity.Error,
-                    source="spice-internal"
-                )
-            )
-
-    def _parse_standalone(self):
-        """Check a buffer with no path of its own.
-
-        Nothing here can resolve an import, so this is the old single-file
-        behaviour: what the file declares is all it knows about.
-        """
-        self.tokens = Lexer().tokenize(self.source)
-        self.ast = Parser().parse(self.tokens)
-
-        self.spice_file = SpiceFile.empty(self.source)
-        self.spice_file.ast = self.ast
-        self.spice_file.tokens = self.tokens
-
-        from spice.compilation.checks import SymbolTableBuilder
-        SymbolTableBuilder().check(self.spice_file)
-
-    def _make_diagnostic(self, error, source: str,
-                         severity: DiagnosticSeverity = DiagnosticSeverity.Error) -> Diagnostic:
-        """Create a diagnostic from an error, extracting line/column if available."""
-        # Handle CheckError with line/column
-        if isinstance(error, CheckError):
-            logger.debug(f"CheckError received: line={error.line}, column={error.column}, message={error.message}")
-            line = max(0, error.line - 1)  # LSP uses 0-indexed lines
-            column = max(0, error.column)
-            message = f"{error.message} ({error.line}:{error.column})"
-        # Handle errors with line/column attributes
-        elif hasattr(error, 'line') and hasattr(error, 'column'):
-            err_line = getattr(error, 'line', 1)
-            err_col = getattr(error, 'column', 0)
-            line = max(0, err_line - 1)
-            column = max(0, err_col)
-            message = f"{error} ({err_line}:{err_col})"
-        # Fallback for string errors
-        else:
-            line = 0
-            column = 0
-            message = str(error)
-
-        return Diagnostic(
-            range=Range(
-                start=Position(line=line, character=column),
-                end=Position(line=line, character=column + 10)
-            ),
-            message=message,
-            severity=severity,
-            source=source
-        )
+    def _report(self, source: str, message: str, line: int = 1, column: int = 0, length: int = 10,
+                severity: DiagnosticSeverity = DiagnosticSeverity.Error) -> None:
+        line, column = max(0, line - 1), max(0, column)
+        self.diagnostics.append(Diagnostic(range=_span(line, column, column + length), message=message, severity=severity, source=source))
 
 
-# Document cache
+# The open documents by URI. What modules there are and what they export takes long to find, so it is
+# kept until a file changes
+
 documents: dict[str, SpiceDocument] = {}
-
-# Module discovery caches. Both are dropped whenever the workspace is, since
-# what a module exports is exactly what changes when a file is saved.
-_module_cache: Dict[str, Dict] = {}  # uri -> {stdlib, packages, spice, all}
-_export_cache: Dict[str, List[Tuple[str, CompletionItemKind]]] = {}  # module_name -> [(name, kind)]
+_module_cache: dict[str, list[tuple[str, str]]] = {}
+_export_cache: dict[tuple[str, str], list[tuple[str, CompletionItemKind]]] = {}
 
 
 def invalidate_caches() -> None:
-    """Forget everything read off disk."""
+    """Forget everything that was read from disk"""
     workspace.invalidate()
     _module_cache.clear()
     _export_cache.clear()
 
 
-def _uri_to_path(uri: str) -> Optional[Path]:
-    """Convert a file:// URI to a Path."""
-    return uri_to_path(uri)
+# Modules #
 
-
-def get_lookup_paths(document_uri: str) -> List[Path]:
-    """Where module names are looked up for this document.
-
-    The project's own list, in the project's own order. This used to be a
-    second implementation living beside the compiler's, and the two disagreed
-    about which directory a bare module name resolves against.
-    """
-    doc_path = _uri_to_path(document_uri)
-    if doc_path is None:
+def get_lookup_paths(document_uri: str) -> list[Path]:
+    """Where a build looks for the modules that a document imports"""
+    path = uri_to_path(document_uri)
+    if path is None:
         return []
-
-    project = workspace.project_for(doc_path)
-    file = project.modules.get(doc_path.resolve())
-    if file is not None:
-        return list(project.lookup_paths_for(file))
-    return [doc_path.parent] + list(project.base_lookup_paths)
-
-
-def scan_for_modules(document_uri: str) -> Dict:
-    """Scan paths for available modules with caching."""
-    if document_uri in _module_cache:
-        return _module_cache[document_uri]
-
-    logger.debug(f"Scanning modules for: {document_uri}")
-
-    modules = {
-        "stdlib": [],      # Python standard library
-        "packages": [],    # Installed packages
-        "spice": [],       # Local .spc files
-        "all": [],         # Combined
-    }
-
-    for name in sys.builtin_module_names:
-        if not name.startswith('_'):
-            modules["stdlib"].append((name, "builtin"))
-
-    paths = get_lookup_paths(document_uri)
-
-    stdlib_path_str = sysconfig.get_path('stdlib') or ""
-
-    for path in paths:
-        if not path.exists():
-            continue
-
-        try:
-            is_stdlib = stdlib_path_str and str(path.resolve()).startswith(stdlib_path_str)
-            is_local = path == _uri_to_path(document_uri).parent if _uri_to_path(document_uri) else False
-
-            for item in path.iterdir():
-                if item.name.startswith(('_', '.')):
-                    continue
-
-                if item.suffix == '.spc':
-                    modules["spice"].append((item.stem, "spice"))
-
-                elif item.suffix == '.py':
-                    category = "stdlib" if is_stdlib else "packages"
-                    modules[category].append((item.stem, "python"))
-
-                elif item.is_dir():
-                    if (item / '__init__.py').exists():
-                        category = "stdlib" if is_stdlib else "packages"
-                        modules[category].append((item.name, "package"))
-                    elif (item / '__init__.spc').exists():
-                        modules["spice"].append((item.name, "spice_package"))
-
-        except PermissionError:
-            continue
-        except Exception as e:
-            logger.debug(f"Error scanning {path}: {e}")
-
-    for key in ["stdlib", "packages", "spice"]:
-        modules[key] = list(set(modules[key]))
-
-    modules["all"] = (
-        [(name, typ) for name, typ in modules["spice"]] +
-        [(name, typ) for name, typ in modules["packages"]] +
-        [(name, typ) for name, typ in modules["stdlib"]]
-    )
-
-    logger.debug(f"Found {len(modules['spice'])} spice, {len(modules['packages'])} packages, {len(modules['stdlib'])} stdlib modules")
-
-    _module_cache[document_uri] = modules
-    return modules
-
-
-def get_module_exports(module_name: str, document_uri: str) -> List[Tuple[str, CompletionItemKind]]:
-    """Get exports from a module (lazy import for Python, parse for Spice)."""
-    cache_key = f"{document_uri}:{module_name}"
-    if cache_key in _export_cache:
-        return _export_cache[cache_key]
-
-    logger.debug(f"Getting exports for module: {module_name}")
-    exports: List[Tuple[str, CompletionItemKind]] = []
-
-    doc_path = _uri_to_path(document_uri)
-    if doc_path:
-        # Check for .spc file in dir
-        spc_path = doc_path.parent / f"{module_name}.spc"
-        if spc_path.exists():
-            exports = _get_spice_file_exports(spc_path)
-            _export_cache[cache_key] = exports
-            return exports
-
-        # Check for .spc package (need to implement __init__ logic for modules first :p)
-        spc_pkg_path = doc_path.parent / module_name / "__init__.spc"
-        if spc_pkg_path.exists():
-            exports = _get_spice_file_exports(spc_pkg_path)
-            _export_cache[cache_key] = exports
-            return exports
-
-    exports = _get_python_module_exports(module_name)
-    _export_cache[cache_key] = exports
-    return exports
-
-
-def _get_python_module_exports(module_name: str) -> List[Tuple[str, CompletionItemKind]]:
-    """Dynamically import a Python module and get its exports."""
-    exports: List[Tuple[str, CompletionItemKind]] = []
-
-    try:
-        module = importlib.import_module(module_name)
-
-        for name in dir(module):
-            if name.startswith('_'):
-                continue
-
-            try:
-                obj = getattr(module, name, None)
-                if obj is None:
-                    kind = CompletionItemKind.Variable
-                elif isinstance(obj, type):
-                    kind = CompletionItemKind.Class
-                elif callable(obj):
-                    kind = CompletionItemKind.Function
-                else:
-                    kind = CompletionItemKind.Variable
-
-                exports.append((name, kind))
-            except Exception:
-                exports.append((name, CompletionItemKind.Variable))
-
-        logger.debug(f"Found {len(exports)} exports from Python module {module_name}")
-
-    except Exception as e:
-        logger.debug(f"Failed to import {module_name}: {e}")
-
-    return exports
-
-
-def _get_spice_file_exports(file_path: Path) -> List[Tuple[str, CompletionItemKind]]:
-    """Parse a .spc file and extract its exports (classes, functions, interfaces)."""
-    exports: List[Tuple[str, CompletionItemKind]] = []
-
-    try:
-        source = file_path.read_text(encoding='utf-8')
-        lexer = Lexer()
-        tokens = lexer.tokenize(source)
-        parser = Parser()
-        ast = parser.parse(tokens)
-
-        for node in ast.body:
-            if isinstance(node, ClassDeclaration):
-                exports.append((node.name, CompletionItemKind.Class))
-            elif isinstance(node, DataClassDeclaration):
-                exports.append((node.name, CompletionItemKind.Class))
-            elif isinstance(node, EnumDeclaration):
-                exports.append((node.name, CompletionItemKind.Enum))
-            elif isinstance(node, FunctionDeclaration):
-                exports.append((node.name, CompletionItemKind.Function))
-            elif isinstance(node, InterfaceDeclaration):
-                exports.append((node.name, CompletionItemKind.Interface))
-
-        logger.debug(f"Found {len(exports)} exports from Spice file {file_path}")
-
-    except Exception as e:
-        logger.debug(f"Failed to parse {file_path}: {e}")
-
-    return exports
-
-
-def detect_import_context(source: str, position: Position) -> Dict:
-    """Detect if cursor is in an import context and what type.
-
-    Returns:
-        {
-            "in_import": bool,
-            "type": "import" | "from_module" | "from_names" | None,
-            "partial": str,  # What user has typed so far
-            "module": str | None,  # For 'from X import', the module name
-        }
-    """
-    result = {
-        "in_import": False,
-        "type": None,
-        "partial": "",
-        "module": None,
-    }
-
-    lines = source.split('\n')
-    if position.line >= len(lines):
-        return result
-
-    line = lines[position.line]
-    line_before_cursor = line[:position.character]
-
-    # "from module import name" - cursor after import
-    from_import_match = re.match(r'^from\s+([\w.]+)\s+import\s+(\w*)$', line_before_cursor)
-    if from_import_match:
-        result["in_import"] = True
-        result["type"] = "from_names"
-        result["module"] = from_import_match.group(1)
-        result["partial"] = from_import_match.group(2)
-        return result
-
-    # "from module import name, name2" - cursor after comma
-    from_import_multi_match = re.match(r'^from\s+([\w.]+)\s+import\s+[\w\s,]+,\s*(\w*)$', line_before_cursor)
-    if from_import_multi_match:
-        result["in_import"] = True
-        result["type"] = "from_names"
-        result["module"] = from_import_multi_match.group(1)
-        result["partial"] = from_import_multi_match.group(2)
-        return result
-
-    # "from partial" - cursor after from
-    from_module_match = re.match(r'^from\s+(\w*)$', line_before_cursor)
-    if from_module_match:
-        result["in_import"] = True
-        result["type"] = "from_module"
-        result["partial"] = from_module_match.group(1)
-        return result
-
-    # "import partial" - cursor after import
-    import_match = re.match(r'^import\s+([\w.]*)$', line_before_cursor)
-    if import_match:
-        result["in_import"] = True
-        result["type"] = "import"
-        result["partial"] = import_match.group(1)
-        return result
-
-    # "import mod1, partial" - cursor after comma in import
-    import_multi_match = re.match(r'^import\s+[\w.\s,]+,\s*([\w.]*)$', line_before_cursor)
-    if import_multi_match:
-        result["in_import"] = True
-        result["type"] = "import"
-        result["partial"] = import_multi_match.group(1)
-        return result
-
-    return result
-
-
-def get_import_completions(uri: str, context: Dict) -> CompletionList:
-    """Generate completion items for import statements."""
-    items: List[CompletionItem] = []
-
-    if context["type"] in ("import", "from_module"):
-        # Suggest module names
-        modules = scan_for_modules(uri)
-        partial = context["partial"].lower()
-
-        for mod_name, mod_type in modules["all"]:
-            if partial and not mod_name.lower().startswith(partial):
-                continue
-
-            # Sort by relevancy
-            if mod_type in ("spice", "spice_package"):
-                sort_prefix = "0"
-                detail = "Spice module"
-            elif mod_type == "builtin":
-                sort_prefix = "2"
-                detail = "Python builtin"
-            elif mod_type == "package":
-                sort_prefix = "1"
-                detail = "Python package"
-            else:
-                sort_prefix = "1"
-                detail = "Python module"
-
-            items.append(CompletionItem(
-                label=mod_name,
-                kind=CompletionItemKind.Module,
-                detail=detail,
-                sort_text=f"{sort_prefix}{mod_name}",
-            ))
-
-    elif context["type"] == "from_names":
-        # Suggest exports from the specified module
-        module_name = context["module"]
-        partial = context["partial"].lower()
-
-        exports = get_module_exports(module_name, uri)
-
-        for name, kind in exports:
-            if partial and not name.lower().startswith(partial):
-                continue
-
-            items.append(CompletionItem(
-                label=name,
-                kind=kind,
-                detail=f"from {module_name}",
-                sort_text=name,
-            ))
-
-    return CompletionList(is_incomplete=False, items=items)
-
-
-def detect_import_definition_context(source: str, position: Position) -> Optional[Dict]:
-    """Detect if cursor is on an import and what part.
-
-    Returns:
-        {
-            "type": "module" | "name",
-            "module": str,  # The module being imported
-            "name": str | None,  # The specific name being imported (for 'from X import Y')
-        }
-        or None if not on an import
-    """
-    lines = source.split('\n')
-    if position.line >= len(lines):
-        return None
-
-    line = lines[position.line]
-    col = position.character
-
-    # Extract word at cursor
-    start = col
-    end = col
-    while start > 0 and (line[start - 1].isalnum() or line[start - 1] == '_' or line[start - 1] == '.'):
-        start -= 1
-    while end < len(line) and (line[end].isalnum() or line[end] == '_' or line[end] == '.'):
-        end += 1
-
-    word = line[start:end]
-    if not word:
-        return None
-
-    # Check for "from module import name" pattern
-    from_import_match = re.match(r'^from\s+([\w.]+)\s+import\s+(.+)$', line)
-    if from_import_match:
-        module = from_import_match.group(1)
-        names_part = from_import_match.group(2)
-
-        # Find where the module name is in the line
-        module_start = line.find(module, 5)  # After "from "
-        module_end = module_start + len(module)
-
-        # Check if cursor is on the module name
-        if module_start <= col <= module_end:
-            return {"type": "module", "module": module, "name": None}
-
-        # Check if cursor is on one of the imported names
-        # Parse the names (handling "name as alias, name2 as alias2" etc.)
-        import_start = line.find("import ") + 7
-        if col >= import_start:
-
-            # Find which name the cursor is on
-            names_str = names_part
-            current_pos = import_start
-            for part in names_str.split(','):
-                part = part.strip()
-
-                # Handle "name as alias"
-                name_match = re.match(r'^(\w+)(?:\s+as\s+\w+)?', part)
-                if name_match:
-                    name = name_match.group(1)
-                    name_pos = line.find(name, current_pos)
-                    if name_pos != -1 and name_pos <= col < name_pos + len(name):
-                        return {"type": "name", "module": module, "name": name}
-                current_pos = line.find(part, current_pos) + len(part)
-
-        return None
-
-    # Check for "import module" pattern
-    import_match = re.match(r'^import\s+([\w.]+)(?:\s+as\s+\w+)?', line)
-    if import_match:
-        module = import_match.group(1)
-        module_start = line.find(module, 7)  # After "import "
-        module_end = module_start + len(module)
-
-        if module_start <= col <= module_end:
-            return {"type": "module", "module": module, "name": None}
-
-    return None
+    project = workspace.project_for(path)
+    file = project.modules.get(path.resolve())
+    return list(project.lookup_paths_for(file)) if file else [path.parent, *project.base_lookup_paths]
 
 
 def resolve_module_path(module_name: str, document_uri: str) -> Optional[Path]:
-    """Resolve a module name to its file path, the way a build would.
-
-    Handed to the project rather than repeated here, so a jump-to-definition on
-    an import line lands on the file the compiler would actually have read.
-    """
-    doc_path = _uri_to_path(document_uri)
-    if doc_path is None:
+    """The file that a build reads for a module"""
+    path = uri_to_path(document_uri)
+    if path is None:
         return None
-
-    project = workspace.project_for(doc_path)
-    file = project.modules.get(doc_path.resolve())
-    return project.resolve_module(module_name, file)
+    project = workspace.project_for(path)
+    return project.resolve_module(module_name, project.modules.get(path.resolve()))
 
 
-def find_symbol_in_file(file_path: Path, symbol_name: str) -> Optional[Tuple[int, int]]:
-    """Find a symbol's line and column in a file. Returns (line, column) 0-indexed."""
+def scan_for_modules(document_uri: str) -> list[tuple[str, str]]:
+    """The modules that a document can import, each with what it is"""
+    if document_uri in _module_cache:
+        return _module_cache[document_uri]
+
+    found = {(name, "Python builtin") for name in sys.builtin_module_names}
+    for path in get_lookup_paths(document_uri):
+        try:
+            for item in path.iterdir():
+                if item.suffix == ".spc":
+                    found.add((item.stem, "Spice module"))
+                elif item.suffix == ".py":
+                    found.add((item.stem, "Python module"))
+                elif (item / "__init__.py").exists():
+                    found.add((item.name, "Python package"))
+                elif (item / "__init__.spc").exists():
+                    found.add((item.name, "Spice module"))
+        except OSError as error:
+            logger.debug(f"Can't list {path}: {error}")
+    _module_cache[document_uri] = sorted(module for module in found if not module[0].startswith(("_", ".")))
+    return _module_cache[document_uri]
+
+
+def get_module_exports(module_name: str, document_uri: str) -> list[tuple[str, CompletionItemKind]]:
+    """The names in a module and what they are, found without running it"""
+    key = (document_uri, module_name)
+    if key not in _export_cache:
+        _export_cache[key] = _read_exports(module_name, document_uri)
+    return _export_cache[key]
+
+
+def _read_exports(module_name: str, document_uri: str) -> list[tuple[str, CompletionItemKind]]:
+    # ^ Those that make their names while running, which the compiler has a list of
+    if module_name in EXPORTS:
+        return [(name, _implicit_kind(record)) for name, record in sorted(EXPORTS[module_name].items())]
+
+    # ^ Those with a source
+    source = resolve_module_path(module_name, document_uri)
+    if source is not None:
+        return _spice_exports(source) if source.suffix == ".spc" else _python_exports(source)
+
+    # ^ Compiled ones
+    # shortcut: only those that the server itself has loaded. The others need stubs to look into
+    return [
+        (name, CompletionItemKind.Class if isinstance(value, type)
+            else CompletionItemKind.Function if callable(value) else CompletionItemKind.Variable)
+        for name, value in vars(sys.modules.get(module_name, object)).items() if not name.startswith("_")
+    ]
+
+
+def _python_exports(path: Path) -> list[tuple[str, CompletionItemKind]]:
     try:
-        if file_path.suffix == '.spc':
-            source = file_path.read_text(encoding='utf-8')
-            lexer = Lexer()
-            tokens = lexer.tokenize(source)
-            parser = Parser()
-            ast = parser.parse(tokens)
+        with tokenize.open(path) as stream:
+            tree = ast.parse(stream.read(), str(path))
+    except (OSError, SyntaxError, UnicodeError) as error:
+        logger.debug(f"Can't read {path}: {error}")
+        return []
 
-            for node in ast.body:
-                if isinstance(node, (ClassDeclaration, FunctionDeclaration, InterfaceDeclaration,
-                                     DataClassDeclaration, EnumDeclaration)):
-                    if node.name == symbol_name:
-                        # AST nodes use 1-indexed lines
-                        return (node.line - 1, node.column)
+    found: dict[str, CompletionItemKind] = {}
+    # In source order, and into blocks such as `if` and `try`, but not into functions and classes
+    waiting = tree.body[::-1]
+    while waiting:
+        node = waiting.pop()
+        if isinstance(node, ast.ClassDef):
+            found[node.name] = CompletionItemKind.Class
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            found[node.name] = CompletionItemKind.Function
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for name in [name for target in targets for name in ast.walk(target)]:
+                if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store):
+                    found[name.id] = CompletionItemKind.Variable
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                found[alias.asname or alias.name.split(".")[0]] = CompletionItemKind.Module
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                found[alias.asname or alias.name] = CompletionItemKind.Variable
+        else:
+            waiting += [*ast.iter_child_nodes(node)][::-1]
+    return [(name, kind) for name, kind in found.items() if not name.startswith(("_", "*"))]
 
-        elif file_path.suffix == '.py':
-            # For Python files, do a simple text search for the definition
-            source = file_path.read_text(encoding='utf-8')
-            lines = source.split('\n')
 
-            for i, line in enumerate(lines):
-                # Look for class or function definitions
-                class_match = re.match(rf'^class\s+{re.escape(symbol_name)}\b', line)
-                if class_match:
-                    return (i, line.find(symbol_name))
+def _parse(path: Path) -> Any:
+    with tokenize.open(path) as stream:
+        return Parser().parse_source(stream.read(), str(path))
 
-                func_match = re.match(rf'^def\s+{re.escape(symbol_name)}\b', line)
-                if func_match:
-                    return (i, line.find(symbol_name))
 
-                # Also check for simple assignments at module level (constants)
-                assign_match = re.match(rf'^{re.escape(symbol_name)}\s*=', line)
-                if assign_match:
-                    return (i, 0)
+def _spice_exports(path: Path) -> list[tuple[str, CompletionItemKind]]:
+    try:
+        return [(node.name, _kinds(node)[1]) for node in _parse(path).body if _kinds(node)]
+    except Exception as error:
+        logger.debug(f"Can't read {path}: {error}")
+        return []
 
-    except Exception as e:
-        logger.debug(f"Error finding symbol {symbol_name} in {file_path}: {e}")
 
+def find_symbol_in_file(path: Path, name: str) -> Optional[tuple[int, int]]:
+    """The line and column of a declaration, both from 0"""
+    try:
+        if path.suffix == ".spc":
+            for node in _parse(path).body:
+                if _kinds(node) and node.name == name:
+                    return node.line - 1, node.column
+        else:
+            pattern = re.compile(rf"(?:class|def)\s+({re.escape(name)})\b|{re.escape(name)}\s*=")
+            for index, line in enumerate(path.read_text(encoding="utf-8").split("\n")):
+                match = pattern.match(line)
+                if match:
+                    return index, max(0, match.start(1))
+    except Exception as error:
+        logger.debug(f"Can't look for {name} in {path}: {error}")
     return None
 
 
-def _declaration_location(module: SpiceFile, node: object, name: str) -> Optional[Location]:
-    """A Location for `name` declared at `node`, in whichever module owns it.
+# Import lines #
 
-    The module is the point. Definition used to answer with the current
-    document's URI whatever it found, so following an imported class jumped to
-    that line number in the file being edited - a different piece of code.
-    """
-    line = getattr(node, "line", None)
-    if line is None:
+def _typed_import(typed: str) -> Optional[tuple[Optional[str], str]]:
+    """What is being written on an import line: the module and the start of a name in it, or None and the start of a module"""
+    match = re.match(r"from\s+([\w.]+)\s+import\s+(?:[\w\s,]+,\s*)?(\w*)$", typed)
+    if match:
+        return match[1], match[2]
+    match = re.match(r"from\s+(\w*)$|import\s+(?:[\w.\s,]+,\s*)?([\w.]*)$", typed)
+    return (None, match[1] or match[2] or "") if match else None
+
+
+def _import_at(line: str, column: int) -> Optional[tuple[str, Optional[str]]]:
+    """The module that the cursor is on in an import line, or the module and the name imported from it"""
+    match = re.match(r"from\s+([\w.]+)\s+import\s+(.+)$", line) or re.match(r"import\s+([\w.]+)", line)
+    if match is None:
         return None
-
-    column = getattr(node, "column", 0) or 0
-    target = Position(line=max(0, line - 1), character=column)
-
-    return Location(
-        uri=path_to_uri(module.path),
-        range=Range(start=target, end=Position(line=target.line, character=column + len(name))),
-    )
-
-
-def get_keyword_completions() -> CompletionList:
-    """Return the default keyword completions."""
-    items: List[CompletionItem] = []
-
-    keywords = [
-        # Spice keywords
-        'interface', 'abstract', 'final', 'static', 'extends', 'implements',
-        'data', 'enum', 'switch', 'case', 'default',
-        # Python keywords
-        'def', 'class', 'if', 'elif', 'else', 'for', 'while', 'return',
-        'import', 'from', 'as', 'with', 'try', 'except', 'finally', 'raise',
-        'pass', 'break', 'continue', 'lambda', 'and', 'or', 'not', 'in', 'is',
-        'True', 'False', 'None',
-    ]
-
-    for keyword in keywords:
-        items.append(CompletionItem(
-            label=keyword,
-            kind=CompletionItemKind.Keyword,
-            detail="Spice keyword"
-        ))
-
-    # Add snippets
-    items.extend([
-        CompletionItem(
-            label="interface",
-            kind=CompletionItemKind.Snippet,
-            detail="Interface declaration",
-            insert_text="interface ${1:Name} {\n\tdef ${2:method}(${3:params}) -> ${4:ReturnType};\n}"
-        ),
-        CompletionItem(
-            label="abstract class",
-            kind=CompletionItemKind.Snippet,
-            detail="Abstract class declaration",
-            insert_text="abstract class ${1:Name} {\n\tabstract def ${2:method}() -> ${3:ReturnType};\n}"
-        ),
-        CompletionItem(
-            label="enum",
-            kind=CompletionItemKind.Snippet,
-            detail="Enum declaration",
-            insert_text="enum ${1:Name} {\n\t${2:FIRST},\n\t${3:SECOND}\n}"
-        ),
-        CompletionItem(
-            label="data class",
-            kind=CompletionItemKind.Snippet,
-            detail="Data class declaration",
-            insert_text="data class ${1:Name}(${2:field}: ${3:Type});"
-        ),
-        CompletionItem(
-            label="switch",
-            kind=CompletionItemKind.Snippet,
-            detail="Switch statement",
-            insert_text="switch (${1:value}) {\n\tcase ${2:pattern}: {\n\t\t${3:pass};\n\t}\n\tdefault: {\n\t\t${4:pass};\n\t}\n}"
-        ),
-    ])
-
-    return CompletionList(is_incomplete=False, items=items)
+    if match.start(1) <= column <= match.end(1):
+        return match[1], None
+    if match.re.groups == 2:
+        # Those before an `as`, and not what comes after it
+        for name in re.finditer(r"(?:^|,)\s*(\w+)", match[2]):
+            if name.start(1) <= column - match.start(2) < name.end(1):
+                return match[1], name[1]
+    return None
 
 
-# How a symbol kind shows up in a completion list.
-SYMBOL_COMPLETION_KINDS = {
+# What things look like #
+
+# In the outline, and in a list of completions
+KINDS = {
+    ClassDeclaration: (SymbolKind.Class, CompletionItemKind.Class),
+    DataClassDeclaration: (SymbolKind.Struct, CompletionItemKind.Class),
+    EnumDeclaration: (SymbolKind.Enum, CompletionItemKind.Enum),
+    InterfaceDeclaration: (SymbolKind.Interface, CompletionItemKind.Interface),
+    FunctionDeclaration: (SymbolKind.Function, CompletionItemKind.Function),
+}
+SYMBOL_KINDS = {
     "class": CompletionItemKind.Class,
     "interface": CompletionItemKind.Interface,
     "function": CompletionItemKind.Function,
@@ -771,609 +339,435 @@ SYMBOL_COMPLETION_KINDS = {
 }
 
 
-def _signature_of(kind: str, symbol: object) -> str:
-    """A one-line rendering of a declaration, for hover and completion detail."""
-    node = getattr(symbol, "node", None)
-    name = getattr(symbol, "name", "")
+def _kinds(node: Any) -> Optional[tuple[SymbolKind, CompletionItemKind]]:
+    """Both kinds of a declaration, or None for any other node"""
+    if getattr(node, "is_struct", False):
+        return SymbolKind.Struct, CompletionItemKind.Struct
+    return KINDS.get(type(node))
 
+
+def _implicit_kind(record: tuple) -> CompletionItemKind:
+    return CompletionItemKind.Variable if record[2] is None else CompletionItemKind.Class
+
+
+def _markdown(text: str) -> MarkupContent:
+    return MarkupContent(kind=MarkupKind.Markdown, value=text)
+
+
+def _struct_fields(node: ClassDeclaration) -> list:
+    """A struct's fields. They are what its generated constructor, its last member, takes"""
+    return node.body[-1].params
+
+
+def _signature_of(kind: str, symbol: Any) -> str:
+    """A declaration on one line"""
+    name, node = symbol.name, symbol.node
     if kind == "interface":
-        methods = getattr(node, "methods", []) or []
-        return f"interface {name} ({len(methods)} method{'s' if len(methods) != 1 else ''})"
+        return f"interface {name} ({len(node.methods)} method{'s' if len(node.methods) != 1 else ''})"
+
+    if kind == "class" and getattr(node, "is_struct", False):
+        fields = "".join(f"{field.name}: {field.type_annotation}; " for field in _struct_fields(node))
+        return f"struct {name} {{ {fields}}}"
 
     if kind == "class":
-        parts = []
-        bases = list(getattr(node, "bases", []) or [])
-        interfaces = list(getattr(node, "interfaces", []) or [])
-        type_parameters = [tp.name for tp in getattr(node, "type_parameters", []) or []]
-
-        head = f"class {name}"
-        if type_parameters:
-            head += "<" + ", ".join(type_parameters) + ">"
-        parts.append(head)
-        if bases:
-            parts.append("extends " + ", ".join(bases))
-        if interfaces:
-            parts.append("implements " + ", ".join(interfaces))
-        return " ".join(parts)
+        # An enum has none of these
+        parameters = [parameter.name for parameter in getattr(node, "type_parameters", [])]
+        text = f"class {name}" + (f"<{', '.join(parameters)}>" if parameters else "")
+        for word, types in (("extends", getattr(node, "bases", [])), ("implements", getattr(node, "interfaces", []))):
+            text += f" {word} {', '.join(types)}" if types else ""
+        return text
 
     if kind in ("function", "method"):
-        params = getattr(symbol, "params", []) or []
-        rendered = ", ".join(
-            f"{p.name}: {p.type_annotation}" if p.type_annotation else p.name
-            for p in params
-            if p.name != "self"
-        )
-        returns = getattr(symbol, "return_type", None)
-        suffix = f" -> {returns}" if returns else ""
-        return f"def {name}({rendered}){suffix}"
+        parameters = [f"{parameter.name}: {parameter.type_annotation}" if parameter.type_annotation else parameter.name
+                      for parameter in symbol.params if parameter.name != "self"]
+        return f"def {name}({', '.join(parameters)})" + (f" -> {symbol.return_type}" if symbol.return_type else "")
 
-    annotation = getattr(symbol, "type_annotation", None)
-    return f"{name}: {annotation}" if annotation else str(name)
+    return f"{name}: {symbol.type_annotation}" if symbol.type_annotation else name
 
 
-def get_symbol_completions(doc: "SpiceDocument") -> List[CompletionItem]:
-    """Everything the document can name - its own declarations and its imports.
+# Documentation #
 
-    Completion used to offer keywords and nothing else, so a class from another
-    module had to be typed out in full and spelled right.
-    """
-    if doc.spice_file is None:
-        return []
+KEYWORDS = {
+    "interface": ("keyword", "Declares an interface (Protocol in Python) that defines method signatures"),
+    "abstract": ("modifier", "Marks a class or method as abstract (must be overridden)"),
+    "final": ("modifier", "Prevents a class from being inherited or a method from being overridden"),
+    "static": ("modifier", "Declares a static method that belongs to the class rather than instances"),
+    "extends": ("keyword", "Specifies class inheritance"),
+    "implements": ("keyword", "Specifies that a class implements one or more interfaces"),
+    "data": ("modifier", "Declares a data class (auto-generated `__init__`, equality, and repr from its fields)"),
+    "enum": ("keyword", "Declares an enumeration of named members"),
+    "struct": ("keyword", "Declares a small value of C numbers and other structs. Giving it to another variable copies it"),
+    "switch": ("keyword", "Matches a value against `case` patterns, with an optional `default` branch"),
+    "case": ("keyword", "A branch of a `switch` statement matched against a pattern"),
+    "default": ("keyword", "The fallback branch of a `switch` statement"),
+}
 
-    items: List[CompletionItem] = []
+PYTHON_TYPES = {
+    "int": "Python arbitrary-precision integer on every output target.",
+    "float": "Python double-precision float semantics on every output target.",
+    "bool": "Python boolean; static checking is optional on every target.",
+    "complex": "Python complex value on every output target.",
+    "str": "Python Unicode string.",
+    "bytes": "Python immutable byte string.",
+    "list": "Python dynamic list.",
+    "dict": "Python dictionary.",
+    "tuple": "Python immutable tuple.",
+    "set": "Python set.",
+    "object": "Python dynamic object.",
+}
 
-    for name, (kind, symbol) in sorted(workspace.visible_symbols(doc.spice_file).items()):
-        items.append(CompletionItem(
-            label=name,
-            kind=SYMBOL_COMPLETION_KINDS.get(kind, CompletionItemKind.Variable),
-            detail=_signature_of(kind, symbol),
-            documentation=MarkupContent(
-                kind=MarkupKind.Markdown,
-                value=f"```spice\n{_signature_of(kind, symbol)}\n```",
-            ),
-            # After keywords, which are what a bare prefix usually means.
-            sort_text=f"zz{name}",
-        ))
 
-    return items
+def _python_types(doc: SpiceDocument, position: Position) -> dict[str, str]:
+    """PYTHON_TYPES without the names that mean something else at the cursor"""
+    top, local = workspace.own_names(doc.spice_file, position.line, position.character)
+    return {name: text for name, text in PYTHON_TYPES.items() if name not in top and name not in local}
+
+
+def _implicit_documentation(name: str, record: tuple) -> str:
+    """What to say about a name that needs no import. `record` is what the compiler's registry has for it"""
+    module, symbol, native = record
+    if module == "spice.arrays":
+        return (f"**`{name}`**\n\nC numbers or structs side by side: `array[float64](1000)` or `array[int32]([1, 2, 3])`."
+                " Checks its bounds and converts what is put into it.\n\n"
+                f"Available without an import. Runtime reference: `{module}.{symbol}`.")
+    description = _number_description(*native) if native else "Implicit language symbol."
+    access = "Available without an import." if name in REGISTRY else "Explicitly imported numeric alias."
+    return f"**`{name}`**\n\n{description}\n\n{access} Runtime reference: `{module}.{symbol}`; native emits preserve the same semantics."
+
+
+def _number_description(bits: int, signed: Any) -> str:
+    """`signed` is None for a float, and "complex" for a complex number"""
+    if signed == "complex":
+        return f"Complex numeric type with {bits // 2}-bit real/imaginary components."
+    if signed is None:
+        return f"{bits}-bit floating-point type with explicit precision."
+    if bits == 1:
+        return "Boolean conversion by truth value; one-byte native storage."
+    low, high = (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if signed else (0, (1 << bits) - 1)
+    return f"{'Signed' if signed else 'Unsigned'} {bits}-bit integer. Range: `{low}` to `{high}`. Arithmetic wraps on overflow."
 
 
 def _annotation_doc(name: str) -> str:
-    """Build hover/detail markdown for a registered compile-time annotation."""
-    proc = all_processors().get(name)
-    if proc is None:
-        return ""
-    doc = (type(proc).__doc__ or "").strip()
-    targets = getattr(proc, "targets", ()) or ()
-    target_str = ", ".join(t.__name__ for t in targets) if targets else "any declaration"
-    parts = [f"**@!{name}** compile-time annotation", f"Applies to: {target_str}"]
-    if doc:
-        parts.append(doc)
-    return "\n\n".join(parts)
+    processor = all_processors()[name]
+    targets = ", ".join(target.__name__ for target in processor.targets) or "any declaration"
+    parts = [f"**@!{name}** compile-time annotation", f"Applies to: {targets}", (type(processor).__doc__ or "").strip()]
+    return "\n\n".join(part for part in parts if part)
 
 
-def detect_annotation_context(source: str, position: Position) -> Dict:
-    """Detect whether the cursor is typing an annotation prefix.
+# Completion #
 
-    Returns {"in_annotation": bool, "retention": "compile_time"|"runtime", "partial": str}.
-    """
-    result = {"in_annotation": False, "retention": "runtime", "partial": ""}
-
-    lines = source.split('\n')
-    if position.line >= len(lines):
-        return result
-
-    line_before_cursor = lines[position.line][:position.character]
-
-    match = re.match(r'^\s*(@!?)([\w.]*)$', line_before_cursor)
-    if match:
-        result["in_annotation"] = True
-        result["retention"] = "compile_time" if match.group(1) == "@!" else "runtime"
-        result["partial"] = match.group(2)
-    return result
-
-
-def get_annotation_completions(context: Dict) -> CompletionList:
-    """Suggest registered compile-time annotation processors for '@!'."""
-    items: List[CompletionItem] = []
-
-    # Only '@!' has a known registry; runtime '@' decorators are arbitrary Python.
-    if context["retention"] == "compile_time":
-        partial = context["partial"].lower()
-        for name in sorted(all_processors()):
-            if partial and not name.lower().startswith(partial):
-                continue
-            items.append(CompletionItem(
-                label=name,
-                kind=CompletionItemKind.Function,
-                detail="Compile-time annotation",
-                documentation=MarkupContent(kind=MarkupKind.Markdown, value=_annotation_doc(name)),
-            ))
-
-    return CompletionList(is_incomplete=False, items=items)
-
-
-@server.feature("initialize")
-def initialize(ls: LanguageServer, params: InitializeParams):
-    """Take the client's workspace folders and any configured search paths.
-
-    The folders matter: they tell the server what a dotted module name resolves
-    against. Guessing that from the open file alone works for a flat directory
-    and gets a package layout wrong.
-    """
-    folders: List[Path] = []
-
-    for folder in getattr(params, "workspace_folders", None) or []:
-        path = uri_to_path(getattr(folder, "uri", ""))
-        if path is not None:
-            folders.append(path)
-
-    root_uri = getattr(params, "root_uri", None)
-    if not folders and root_uri:
-        path = uri_to_path(root_uri)
-        if path is not None:
-            folders.append(path)
-
-    extra = _configured_lookup_paths(getattr(params, "initialization_options", None))
-
-    logger.info(f"Workspace folders: {folders}; extra lookup paths: {extra}")
-    workspace.configure(workspace_folders=folders, extra_paths=extra)
-
-
-def _configured_lookup_paths(options: object) -> List[Path]:
-    """`spice.lookupPaths` from the client, if it sent any.
-
-    The server used to carry a note wishing for this - a project that keeps its
-    sources under `src/` has no way to say so otherwise.
-    """
-    if not options:
-        return []
-
-    raw = None
-    if isinstance(options, dict):
-        raw = options.get("lookupPaths")
-    else:
-        raw = getattr(options, "lookupPaths", None)
-
-    if not raw:
-        return []
-
-    paths: List[Path] = []
-    for entry in raw:
-        try:
-            candidate = Path(str(entry)).expanduser()
-            if candidate.exists():
-                paths.append(candidate)
-            else:
-                logger.warning(f"Configured lookup path does not exist: {candidate}")
-        except Exception as error:
-            logger.warning(f"Bad lookup path {entry!r}: {error}")
-
-    return paths
-
-
-@server.feature("textDocument/didOpen")
-def did_open(ls: LanguageServer, params: DidOpenTextDocumentParams):
-    """Handle document open event."""
-    uri = params.text_document.uri
-    source = params.text_document.text
-
-    logger.info(f"Document opened: {uri}")
-
-    # Parse and cache document
-    doc = SpiceDocument(uri, source)
-    documents[uri] = doc
-
-    # Send diagnostics
-    ls.text_document_publish_diagnostics(PublishDiagnosticsParams(uri=uri, diagnostics=doc.diagnostics))
-
-
-@server.feature("textDocument/didChange")
-def did_change(ls: LanguageServer, params: DidChangeTextDocumentParams):
-    """Handle document change event."""
-    uri = params.text_document.uri
-
-    # Get latest content
-    if params.content_changes:
-        source = params.content_changes[0].text
-
-        logger.info(f"Document changed: {uri}")
-
-        # Re-parse document
-        doc = SpiceDocument(uri, source)
-        documents[uri] = doc
-
-        # Send updated diagnostics
-        ls.text_document_publish_diagnostics(PublishDiagnosticsParams(uri=uri, diagnostics=doc.diagnostics))
-
-
-@server.feature("textDocument/didSave")
-def did_save(ls: LanguageServer, params: DidSaveTextDocumentParams):
-    """Handle document save event.
-
-    A save is the moment what other files see of this one changes, so the
-    cached projects go and every open document is re-checked against fresh
-    sources.
-    """
-    uri = params.text_document.uri
-    logger.info(f"Document saved: {uri}")
-
-    invalidate_caches()
-    _republish_all(ls)
-
-
-def _handle_import_definition(uri: str, import_ctx: Dict) -> Optional[Location]:
-    """Handle go-to-definition for import statements."""
-    module_name = import_ctx["module"]
-    symbol_name = import_ctx.get("name")
-
-    # Resolve the module to a file path
-    module_path = resolve_module_path(module_name, uri)
-    if not module_path:
-        logger.debug(f"Could not resolve module: {module_name}")
-        return None
-
-    logger.debug(f"Resolved module {module_name} to {module_path}")
-
-    target_uri = path_to_uri(module_path)
-
-    if import_ctx["type"] == "module":
-        # Jump to the module file (line 0)
-        return Location(
-            uri=target_uri,
-            range=Range(
-                start=Position(line=0, character=0),
-                end=Position(line=0, character=0)
-            )
-        )
-
-    elif import_ctx["type"] == "name" and symbol_name:
-        # Jump to the specific symbol in the module
-        symbol_pos = find_symbol_in_file(module_path, symbol_name)
-        if symbol_pos:
-            line, col = symbol_pos
-            return Location(
-                uri=target_uri,
-                range=Range(
-                    start=Position(line=line, character=col),
-                    end=Position(line=line, character=col + len(symbol_name))
-                )
-            )
-        else:
-            # Symbol not found, just jump to file
-            logger.debug(f"Symbol {symbol_name} not found in {module_path}, jumping to file")
-            return Location(
-                uri=target_uri,
-                range=Range(
-                    start=Position(line=0, character=0),
-                    end=Position(line=0, character=0)
-                )
-            )
-
-    return None
+SNIPPETS = [
+    ("def function", "Dynamic Python function",
+     "def ${1:name}(${2:args}) {\n\t${0:pass};\n}"),
+    ("native function", "Explicit numeric types; no import required",
+     "def ${1:name}(${2:value}: ${3:int64}) -> $3 {\n\treturn ${0:value};\n}"),
+    ("interface", "Interface declaration",
+     "interface ${1:Name} {\n\tdef ${2:method}(${3:params}) -> ${4:ReturnType};\n}"),
+    ("abstract class", "Abstract class declaration",
+     "abstract class ${1:Name} {\n\tabstract def ${2:method}() -> ${3:ReturnType};\n}"),
+    ("enum", "Enum declaration",
+     "enum ${1:Name} {\n\t${2:FIRST},\n\t${3:SECOND}\n}"),
+    ("data class", "Data class declaration",
+     "data class ${1:Name}(${2:field}: ${3:Type});"),
+    ("struct", "Struct declaration",
+     "struct ${1:Name} {\n\t${2:field}: ${3:float64};\n}"),
+    ("switch", "Switch statement",
+     "switch (${1:value}) {\n\tcase ${2:pattern}:\n\t\t${3:pass};\n\tdefault:\n\t\t${4:pass};\n}"),
+]
 
 
 @server.feature("textDocument/completion")
 def completions(params: CompletionParams) -> Optional[CompletionList]:
-    """Provide completion items."""
-    uri = params.text_document.uri
-    position = params.position
-
-    if uri not in documents:
+    doc, line = _under_cursor(params)
+    if doc is None:
         return None
+    typed = (line or "")[:params.position.character]
 
-    doc = documents[uri]
+    annotation = re.match(r"\s*(@!?)([\w.]*)$", typed)
+    importing = _typed_import(typed)
+    if annotation:
+        # A runtime `@` is a Python decorator, and any function can be one
+        items = get_annotation_completions(annotation[2]) if annotation[1] == "@!" else []
+    elif importing:
+        items = get_import_completions(doc.uri, *importing)
+    else:
+        items = [*get_keyword_completions().items, *get_symbol_completions(doc), *get_implicit_completions(doc, params.position)]
+    return CompletionList(is_incomplete=False, items=items)
 
-    # Check if we're typing an annotation prefix '@' / '@!'
-    annotation_ctx = detect_annotation_context(doc.source, position)
-    if annotation_ctx["in_annotation"]:
-        logger.debug(f"Annotation context detected: {annotation_ctx}")
-        return get_annotation_completions(annotation_ctx)
 
-    # Check if we're in an import context
-    import_ctx = detect_import_context(doc.source, position)
+def _starting_with(typed: str, items: list[CompletionItem]) -> list[CompletionItem]:
+    return [item for item in items if item.label.lower().startswith(typed.lower())]
 
-    if import_ctx["in_import"]:
-        logger.debug(f"Import context detected: {import_ctx}")
-        return get_import_completions(uri, import_ctx)
 
-    # Keywords and snippets, plus everything this file can actually name.
-    result = get_keyword_completions()
-    result.items.extend(get_symbol_completions(doc))
-    return result
+def get_annotation_completions(typed: str) -> list[CompletionItem]:
+    return _starting_with(typed, [CompletionItem(
+        label=name, kind=CompletionItemKind.Function, detail="Compile-time annotation", documentation=_markdown(_annotation_doc(name)),
+    ) for name in sorted(all_processors())])
 
+
+def get_import_completions(uri: str, module: Optional[str], typed: str) -> list[CompletionItem]:
+    """The names in a module, or all modules if there is none yet"""
+    if module is not None:
+        return _starting_with(typed, [CompletionItem(label=name, kind=kind, detail=f"from {module}", sort_text=name)
+                                      for name, kind in get_module_exports(module, uri)])
+    # Spice's come first, and those built into Python last
+    order = {"Spice module": 0, "Python builtin": 2}
+    return _starting_with(typed, [CompletionItem(label=name, kind=CompletionItemKind.Module, detail=what, sort_text=f"{order.get(what, 1)}{name}")
+                                  for name, what in scan_for_modules(uri)])
+
+
+def get_keyword_completions() -> CompletionList:
+    """Keywords and snippets"""
+    python = [word for word in python_keyword.kwlist + python_keyword.softkwlist if word not in KEYWORDS]
+    items = [CompletionItem(label=word, kind=CompletionItemKind.Keyword, detail="Spice keyword") for word in [*KEYWORDS, *python]]
+    items += [CompletionItem(label=label, kind=CompletionItemKind.Snippet, detail=detail,
+                             insert_text=text, insert_text_format=InsertTextFormat.Snippet) for label, detail, text in SNIPPETS]
+    return CompletionList(is_incomplete=False, items=items)
+
+
+def get_symbol_completions(doc: SpiceDocument) -> list[CompletionItem]:
+    """What the document and its imports declare"""
+    items = []
+    for name, (kind, symbol) in sorted(workspace.visible_symbols(doc.spice_file).items()):
+        signature = _signature_of(kind, symbol)
+        items.append(CompletionItem(
+            label=name,
+            kind=CompletionItemKind.Struct if getattr(symbol.node, "is_struct", False) else SYMBOL_KINDS[kind],
+            detail=signature,
+            documentation=_markdown(f"```spice\n{signature}\n```"),
+            # After the keywords, which are what a few letters usually mean
+            sort_text=f"zz{name}",
+        ))
+    return items
+
+
+def get_implicit_completions(doc: SpiceDocument, position: Position) -> list[CompletionItem]:
+    """The types that need no import, Spice's and Python's"""
+    items = [CompletionItem(
+        label=name, kind=_implicit_kind(record), detail=f"Implicit {record[0]}.{record[1]}",
+        documentation=_markdown(_implicit_documentation(name, record)), sort_text=f"zy{name}",
+    ) for name, record in sorted(workspace.implicit_symbols(doc.spice_file, position.line, position.character).items()) if "." not in name]
+    return items + [CompletionItem(label=name, kind=CompletionItemKind.Class, detail=text)
+                    for name, text in _python_types(doc, position).items()]
+
+
+# Hover #
 
 @server.feature("textDocument/hover")
 def hover(params: HoverParams) -> Optional[Hover]:
-    """Provide hover information."""
-    uri = params.text_document.uri
-    position = params.position
-
-    if uri not in documents:
+    """Explain the number or name at the cursor. The first of these that knows it answers"""
+    doc, line = _under_cursor(params)
+    if line is None:
         return None
+    row, column = params.position.line, params.position.character
 
-    doc = documents[uri]
+    # ^ A number like 2.5e-3
+    number = _match_at(r"\d+\.?\d*[eE][+-]?\d+", line, column)
+    plain = number and _plain_number(number.group())
+    if plain:
+        return Hover(contents=_markdown(f"**Scientific Notation for:** `{plain}`"), range=_span(row, *number.span()))
 
-    # Get word at position
-    lines = doc.source.split('\n')
-    if position.line >= len(lines):
+    name = _match_at(r"\w+", line, column)
+    if name is None:
         return None
+    word, span = name.group(), _span(row, *name.span())
 
-    line = lines[position.line]
-    col = position.character
+    # ^ A C number, by itself, as part of `module.name`, or where it is imported
+    records = workspace.implicit_symbols(doc.spice_file, row, column)
+    qualified = _match_at(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", line, column)
+    record = records.get(qualified.group() if qualified else word)
+    module, imported = _import_at(line, column) or (None, None)
+    if imported:
+        record = EXPORTS.get(module, {}).get(imported)
+    if record:
+        return Hover(contents=_markdown(_implicit_documentation(word, record)), range=span)
 
-    # Check for scientific notation number at cursor position
-    # Pattern matches: 1e10, 2.5e-3, 3E+5, 4.0E2, etc.
-    sci_pattern = re.compile(r'\d+\.?\d*[eE][+-]?\d+')
-    for match in sci_pattern.finditer(line):
-        if match.start() <= col <= match.end():
-            sci_str = match.group(0)
-            try:
-                # Use Decimal for arbitrary precision (no floating point errors)
-                parsed_value = Decimal(sci_str)
-                abs_value = abs(parsed_value)
-                # Keep scientific notation only for extreme values
-                if abs_value >= Decimal('1e30') or (abs_value < Decimal('1e-30') and abs_value != 0):
-                    formatted = f"{parsed_value:.10g}"
-                else:
-                    # Convert to string, strip trailing zeros, add comma separators
-                    raw = format(parsed_value, 'f')
-                    if '.' in raw:
-                        int_part, dec_part = raw.split('.')
-                        dec_part = dec_part.rstrip('0')
-                        if dec_part:
-                            formatted = f"{int(int_part):,}.{dec_part}"
-                        else:
-                            formatted = f"{int(int_part):,}"
-                    else:
-                        formatted = f"{int(raw):,}"
-                return Hover(
-                    contents=MarkupContent(
-                        kind=MarkupKind.Markdown,
-                        value=f"**Scientific Notation for:** `{formatted}`"
-                    ),
-                    range=Range(
-                        start=Position(line=position.line, character=match.start()),
-                        end=Position(line=position.line, character=match.end())
-                    )
-                )
-            except (ValueError, InvalidOperation):
-                pass
+    # ^ Something that is part of a language
+    text = _word_documentation(doc, params.position, line, word)
+    if text:
+        return Hover(contents=_markdown(text))
 
-    # Simple word extraction for keywords/identifiers
-    start = col
-    end = col
+    # ^ A declaration
+    found = workspace.declaration_of(doc.spice_file, word)
+    if found is None:
+        return None
+    module, kind, symbol = found
+    text = f"```spice\n{_signature_of(kind, symbol)}\n```"
+    if module.path != doc.spice_file.path:
+        text += f"\n\n*from `{module.path.name}`*"
+    return Hover(contents=_markdown(text), range=span)
 
-    while start > 0 and (line[start - 1].isalnum() or line[start - 1] == '_'):
-        start -= 1
 
-    while end < len(line) and (line[end].isalnum() or line[end] == '_'):
-        end += 1
-
-    word = line[start:end]
-
-    hover_docs = {
-        'interface': '**interface** keyword\n\nDeclares an interface (Protocol in Python) that defines method signatures',
-        'abstract': '**abstract** modifier\n\nMarks a class or method as abstract (must be overridden)',
-        'final': '**final** modifier\n\nPrevents a class from being inherited or a method from being overridden',
-        'static': '**static** modifier\n\nDeclares a static method that belongs to the class rather than instances',
-        'extends': '**extends** keyword\n\nSpecifies class inheritance',
-        'implements': '**implements** keyword\n\nSpecifies that a class implements one or more interfaces',
-        'data': '**data** modifier\n\nDeclares a data class (auto-generated `__init__`, equality, and repr from its fields)',
-        'enum': '**enum** keyword\n\nDeclares an enumeration of named members',
-        'switch': '**switch** keyword\n\nMatches a value against `case` patterns, with an optional `default` branch',
-        'case': '**case** keyword\n\nA branch of a `switch` statement matched against a pattern',
-        'default': '**default** keyword\n\nThe fallback branch of a `switch` statement',
-    }
-
-    if word in hover_docs:
-        return Hover(
-            contents=MarkupContent(
-                kind=MarkupKind.Markdown,
-                value=hover_docs[word]
-            )
-        )
-
+def _word_documentation(doc: SpiceDocument, position: Position, line: str, word: str) -> Optional[str]:
+    # `struct` is a name anywhere else, like the module's
+    if word in KEYWORDS and (word != "struct" or re.match(r"\s*struct\s+\w+\s*[{:]", line)):
+        what, text = KEYWORDS[word]
+        return f"**{word}** {what}\n\n{text}"
     if word in all_processors():
-        return Hover(
-            contents=MarkupContent(
-                kind=MarkupKind.Markdown,
-                value=_annotation_doc(word)
-            )
-        )
+        return _annotation_doc(word)
+    text = _python_types(doc, position).get(word)
+    return f"**`{word}`**\n\n{text}" if text else None
 
-    # A declared name: show what it actually is, and where it came from.
-    if doc.spice_file is not None and word:
-        found = workspace.declaration_of(doc.spice_file, word)
-        if found is not None:
-            module, kind, symbol = found
-            lines = [f"```spice\n{_signature_of(kind, symbol)}\n```"]
-            if module.path != doc.spice_file.path:
-                lines.append(f"*from `{module.path.name}`*")
-            return Hover(
-                contents=MarkupContent(kind=MarkupKind.Markdown, value="\n\n".join(lines)),
-                range=Range(
-                    start=Position(line=position.line, character=start),
-                    end=Position(line=position.line, character=end),
-                ),
-            )
 
-    return None
+def _plain_number(text: str) -> Optional[str]:
+    """A number in scientific notation written out, unless that takes too many digits"""
+    try:
+        number = Decimal(text)
+        if number and not Decimal("1e-30") <= number < Decimal("1e30"):
+            return f"{number:.10g}"
+        plain = f"{number:,f}"
+        return plain.rstrip("0").rstrip(".") if "." in plain else plain
+    except ArithmeticError:
+        # An exponent too big for Decimal
+        return None
 
+
+# Go to definition #
 
 @server.feature("textDocument/definition")
 def definition(params: DefinitionParams) -> Optional[Location]:
-    """Provide go-to-definition support."""
-    uri = params.text_document.uri
-    position = params.position
-
-    if uri not in documents:
+    doc, line = _under_cursor(params)
+    if line is None:
         return None
 
-    doc = documents[uri]
+    imported = _import_at(line, params.position.character)
+    if imported:
+        return _import_location(doc.uri, *imported)
 
-    # Check if cursor is on an import statement first
-    import_ctx = detect_import_definition_context(doc.source, position)
-    if import_ctx:
-        logger.debug(f"Import definition context: {import_ctx}")
-        return _handle_import_definition(uri, import_ctx)
-
-    # Get word at position
-    lines = doc.source.split('\n')
-    if position.line >= len(lines):
+    name = _match_at(r"\w+", line, params.position.character)
+    found = name and workspace.declaration_of(doc.spice_file, name.group())
+    if not found:
         return None
+    module, _, symbol = found
+    return Location(uri=path_to_uri(module.path), range=_node_range(symbol.node, name.group()))
 
-    line = lines[position.line]
 
-    # Extract word at cursor position
-    start = position.character
-    end = position.character
-
-    while start > 0 and (line[start - 1].isalnum() or line[start - 1] == '_'):
-        start -= 1
-
-    while end < len(line) and (line[end].isalnum() or line[end] == '_'):
-        end += 1
-
-    word = line[start:end]
-
-    if not word:
+def _import_location(uri: str, module_name: str, name: Optional[str]) -> Optional[Location]:
+    """Where a module declares a name, or its first line without one"""
+    path = resolve_module_path(module_name, uri)
+    if path is None:
         return None
+    found = find_symbol_in_file(path, name) if name else None
+    line, column = found or (0, 0)
+    return Location(uri=path_to_uri(path), range=_span(line, column, column + len(name) if found else 0))
 
-    logger.debug(f"Looking up definition for: '{word}'")
 
-    # Searched through the project, so a name that came in on an import
-    # resolves - and resolves to the module that actually declares it.
-    if doc.spice_file is not None:
-        found = workspace.declaration_of(doc.spice_file, word)
-        if found is not None:
-            module, kind, symbol = found
-            node = symbol.node
-            logger.debug(f"Found {kind} '{word}' in {module.path}")
-            location = _declaration_location(module, node, word)
-            if location is not None:
-                return location
-
-    logger.debug(f"Symbol '{word}' not found")
-    return None
-
+# Outline #
 
 @server.feature("textDocument/documentSymbol")
-def document_symbols(params: DocumentSymbolParams) -> Optional[List[DocumentSymbol]]:
-    """The outline: what this file declares, with its members nested inside."""
-    uri = params.text_document.uri
-    doc = documents.get(uri)
+def document_symbols(params: DocumentSymbolParams) -> Optional[list[DocumentSymbol]]:
+    doc = documents.get(params.text_document.uri)
     if doc is None or doc.ast is None:
         return None
-
-    symbols: List[DocumentSymbol] = []
-    for node in doc.ast.body:
-        symbol = _outline_symbol(node)
-        if symbol is not None:
-            symbols.append(symbol)
-
-    return symbols or None
+    return [_outline_symbol(node) for node in doc.ast.body if _kinds(node)] or None
 
 
-# What each declaration looks like in the outline.
-OUTLINE_KINDS = {
-    ClassDeclaration: SymbolKind.Class,
-    DataClassDeclaration: SymbolKind.Struct,
-    EnumDeclaration: SymbolKind.Enum,
-    InterfaceDeclaration: SymbolKind.Interface,
-    FunctionDeclaration: SymbolKind.Function,
-}
+def _outline_symbol(node: Any) -> DocumentSymbol:
+    """A declaration with all that are inside it"""
+    body, fields = getattr(node, "body", []), getattr(node, "fields", [])
+    if getattr(node, "is_struct", False):
+        body, fields = body[:-1], _struct_fields(node)
+    children = [_outline_symbol(member) for member in body if _kinds(member)]
+    children += [_outline_entry(method, method.name, SymbolKind.Method) for method in getattr(node, "methods", [])]
+    # Fields don't know where they are, so they lead to what they belong to
+    children += [_outline_entry(node, field.name, SymbolKind.Field, detail=field.type_annotation) for field in fields]
+    return _outline_entry(node, node.name, _kinds(node)[0], children=children or None)
 
 
-def _node_range(node: object, name: str) -> Range:
-    """A node's own line, which is all the AST records of its extent.
-
-    Declarations carry a start position and no end, so the whole declaration and
-    its selection range are the same span. Editors accept that; it just means
-    the outline highlights the header rather than the body.
-    """
-    line = max(0, (getattr(node, "line", 1) or 1) - 1)
-    column = getattr(node, "column", 0) or 0
-    return Range(
-        start=Position(line=line, character=column),
-        end=Position(line=line, character=column + len(name)),
-    )
-
-
-def _outline_symbol(node: object) -> Optional[DocumentSymbol]:
-    kind = OUTLINE_KINDS.get(type(node))
-    if kind is None:
-        return None
-
-    name = getattr(node, "name", None)
-    if not name:
-        return None
-
-    children: List[DocumentSymbol] = []
-    for member in getattr(node, "body", []) or []:
-        child = _outline_symbol(member)
-        if child is not None:
-            children.append(child)
-
-    # An interface's signatures aren't in `body`, and a data class's fields
-    # aren't either - both are worth showing.
-    for signature in getattr(node, "methods", []) or []:
-        signature_name = getattr(signature, "name", None)
-        if signature_name:
-            children.append(DocumentSymbol(
-                name=signature_name,
-                kind=SymbolKind.Method,
-                range=_node_range(signature, signature_name),
-                selection_range=_node_range(signature, signature_name),
-            ))
-
-    for field in getattr(node, "fields", []) or []:
-        field_name = getattr(field, "name", None)
-        if field_name:
-            children.append(DocumentSymbol(
-                name=field_name,
-                detail=getattr(field, "type_annotation", None),
-                kind=SymbolKind.Field,
-                range=_node_range(node, field_name),
-                selection_range=_node_range(node, field_name),
-            ))
-
+def _outline_entry(node: Any, name: str, kind: SymbolKind, **more: Any) -> DocumentSymbol:
     span = _node_range(node, name)
-    return DocumentSymbol(
-        name=name,
-        kind=kind,
-        range=span,
-        selection_range=span,
-        children=children or None,
+    return DocumentSymbol(name=name, kind=kind, range=span, selection_range=span, **more)
+
+
+# The session #
+
+@server.feature("initialize")
+def initialize(ls: LanguageServer, params: InitializeParams) -> None:
+    """Take the opened folders and the settings from the editor"""
+    folders = [folder.uri for folder in params.workspace_folders or []] or [params.root_uri or ""]
+    options = params.initialization_options
+    workspace.configure(
+        workspace_folders=[path for path in map(uri_to_path, folders) if path is not None],
+        extra_paths=_configured_lookup_paths(_option(options, "lookupPaths", None)),
+        strict_types=bool(_option(options, "strictTypes", False)),
+        emit=_option(options, "emit", "py"),
     )
+    logger.info(f"Folders: {workspace.workspace_folders}; extra lookup paths: {workspace.extra_paths}")
 
 
-@server.feature("workspace/didChangeWatchedFiles")
-def did_change_watched_files(ls: LanguageServer, params: DidChangeWatchedFilesParams):
-    """A .spc file changed outside the editor - drop what was read off disk."""
-    logger.info("Watched files changed; invalidating workspace")
-    invalidate_caches()
-    _republish_all(ls)
+def _option(options: Any, name: str, default: Any) -> Any:
+    """Editors send an object, which can arrive as a dict or as something with attributes"""
+    return options.get(name, default) if isinstance(options, dict) else getattr(options, name, default)
+
+
+def _configured_lookup_paths(entries: Any) -> list[Path]:
+    """The directories in the `spice.lookupPaths` setting"""
+    paths = []
+    for entry in entries or []:
+        try:
+            path = Path(str(entry)).expanduser()
+            if path.exists():
+                paths.append(path)
+            else:
+                logger.warning(f"Configured lookup path does not exist: {path}")
+        except (OSError, RuntimeError, ValueError) as error:
+            logger.warning(f"Bad lookup path {entry!r}: {error}")
+    return paths
+
+
+def _under_cursor(params: Any) -> tuple[Optional[SpiceDocument], Optional[str]]:
+    """The document that a request is about, and the line with the cursor. None if there is no such thing"""
+    doc = documents.get(params.text_document.uri)
+    lines = doc.source.split("\n") if doc else []
+    return doc, lines[params.position.line] if params.position.line < len(lines) else None
+
+
+def _publish(ls: LanguageServer, uri: str, source: str) -> None:
+    """Check a document and tell the editor what is wrong with it"""
+    documents[uri] = SpiceDocument(uri, source)
+    ls.text_document_publish_diagnostics(PublishDiagnosticsParams(uri=uri, diagnostics=documents[uri].diagnostics))
 
 
 def _republish_all(ls: LanguageServer) -> None:
-    """Re-check every open document and publish the result.
-
-    A change in one module can turn a diagnostic in another on or off - that is
-    the point of resolving across modules - so the file being edited is not the
-    only one whose squiggles may be out of date.
-    """
-    for uri, existing in list(documents.items()):
-        refreshed = SpiceDocument(uri, existing.source)
-        documents[uri] = refreshed
-        ls.text_document_publish_diagnostics(
-            PublishDiagnosticsParams(uri=uri, diagnostics=refreshed.diagnostics)
-        )
+    """Check all open documents again, as a change in one file can break another or fix it"""
+    invalidate_caches()
+    for uri, doc in list(documents.items()):
+        _publish(ls, uri, doc.source)
 
 
-def start_server():
-    """Start the Spice LSP server."""
-    logger.info("Starting Spice Language Server")
+@server.feature("textDocument/didOpen")
+def did_open(ls: LanguageServer, params: DidOpenTextDocumentParams) -> None:
+    _publish(ls, params.text_document.uri, params.text_document.text)
+
+
+@server.feature("textDocument/didChange")
+def did_change(ls: LanguageServer, params: DidChangeTextDocumentParams) -> None:
+    if params.content_changes:
+        _publish(ls, params.text_document.uri, params.content_changes[0].text)
+
+
+@server.feature("textDocument/didSave")
+def did_save(ls: LanguageServer, params: DidSaveTextDocumentParams) -> None:
+    _republish_all(ls)
+
+
+@server.feature("textDocument/didClose")
+def did_close(ls: LanguageServer, params: DidCloseTextDocumentParams) -> None:
+    uri = params.text_document.uri
+    documents.pop(uri, None)
+    ls.text_document_publish_diagnostics(PublishDiagnosticsParams(uri=uri, diagnostics=[]))
+    # The others read the saved file from now on
+    _republish_all(ls)
+
+
+@server.feature("workspace/didChangeWatchedFiles")
+def did_change_watched_files(ls: LanguageServer, params: DidChangeWatchedFilesParams) -> None:
+    """A file changed outside the editor"""
+    _republish_all(ls)
+
+
+def start_server() -> None:
+    logger.info(f"Starting the Spice language server {__version__}")
     server.start_io()
 
 

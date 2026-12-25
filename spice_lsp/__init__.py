@@ -1,3 +1,5 @@
-"""Spice Language Server Package."""
+"""Spice Language Server Package"""
 
-__version__ = "0.1.0"
+from importlib.metadata import version
+
+__version__ = version("spice-lsp")
